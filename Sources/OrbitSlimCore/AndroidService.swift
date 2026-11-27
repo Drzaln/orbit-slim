@@ -71,6 +71,183 @@ public enum AndroidService {
         return mapping
     }
 
+    // MARK: - Physical devices
+
+    struct ADBDeviceLine: Equatable {
+        let serial: String
+        let state: String
+        let fields: [String: String]
+    }
+
+    /// Parses `adb devices -l`. State can be multi-word (`no permissions`),
+    /// so everything before the first `key:value` token is the state.
+    static func parseDeviceList(_ output: String) -> [ADBDeviceLine] {
+        output
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n")
+            .compactMap { raw -> ADBDeviceLine? in
+                let line = raw.trimmingCharacters(in: .whitespaces)
+                guard !line.isEmpty,
+                      !line.hasPrefix("List of devices"),
+                      !line.hasPrefix("*") else { return nil }
+                let tokens = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+                guard tokens.count >= 2 else { return nil }
+
+                var stateWords: [String] = []
+                var fields: [String: String] = [:]
+                for token in tokens.dropFirst() {
+                    if !stateWords.isEmpty, let colon = token.firstIndex(of: ":") {
+                        fields[String(token[..<colon])] = String(token[token.index(after: colon)...])
+                    } else if fields.isEmpty {
+                        stateWords.append(token)
+                    }
+                }
+                return ADBDeviceLine(
+                    serial: tokens[0],
+                    state: stateWords.joined(separator: " "),
+                    fields: fields
+                )
+            }
+    }
+
+    /// USB serials are opaque strings; wireless ones are `host:port` (adb
+    /// connect) or an mDNS name (`adb-<id>._adb-tls-connect._tcp`).
+    static func connection(for line: ADBDeviceLine) -> DeviceConnection {
+        if line.fields["usb"] != nil { return .usb }
+        let serial = line.serial
+        if serial.contains("._adb-tls-connect._tcp") || serial.contains("._adb._tcp") {
+            return .network
+        }
+        if let colon = serial.lastIndex(of: ":"), Int(serial[serial.index(after: colon)...]) != nil {
+            return .network
+        }
+        return .usb
+    }
+
+    static func isEmulatorSerial(_ serial: String) -> Bool {
+        serial.hasPrefix("emulator-")
+    }
+
+    /// Every non-emulator adb target: phones over USB, `adb connect` and
+    /// Android 11+ wireless debugging.
+    public static func physicalDevices() async -> [PhysicalDevice] {
+        guard let adb = adbPath,
+              let result = try? await Shell.run(adb, ["devices", "-l"], timeout: 20),
+              result.succeeded else {
+            return []
+        }
+
+        let lines = parseDeviceList(result.stdout).filter { !isEmulatorSerial($0.serial) }
+        guard !lines.isEmpty else { return [] }
+
+        var devices: [(device: PhysicalDevice, hardwareSerial: String?)] = []
+        await withTaskGroup(of: (PhysicalDevice, String?)?.self) { group in
+            for line in lines {
+                group.addTask {
+                    let state: PhysicalDeviceState
+                    switch line.state {
+                    case "device": state = .ready
+                    case "unauthorized": state = .unauthorized
+                    case "offline": state = .unavailable("Offline — reconnect the device")
+                    case "": state = .unavailable("Unknown state")
+                    default: state = .unavailable(line.state.capitalized)
+                    }
+
+                    var name = line.fields["model"]?.replacingOccurrences(of: "_", with: " ")
+                    var version: String?
+                    var hardwareSerial: String?
+                    if state == .ready {
+                        let props = await properties(
+                            serial: line.serial,
+                            keys: ["ro.product.manufacturer", "ro.product.model", "ro.build.version.release", "ro.serialno"]
+                        )
+                        // ro.serialno identifies a QEMU guest too; skip those
+                        // (an emulator reached via `adb connect localhost:5555`).
+                        if props["ro.kernel.qemu"] == "1" { return nil }
+                        if let model = props["ro.product.model"], !model.isEmpty {
+                            let maker = props["ro.product.manufacturer"] ?? ""
+                            name = model.localizedCaseInsensitiveContains(maker) || maker.isEmpty
+                                ? model
+                                : "\(maker.capitalized) \(model)"
+                        }
+                        version = props["ro.build.version.release"].map { "Android \($0)" }
+                        hardwareSerial = props["ro.serialno"]
+                    }
+
+                    return (PhysicalDevice(
+                        platform: .android,
+                        identifier: line.serial,
+                        name: name ?? line.serial,
+                        model: line.fields["device"],
+                        osVersion: version,
+                        connection: connection(for: line),
+                        state: state
+                    ), hardwareSerial)
+                }
+            }
+            for await entry in group {
+                if let entry { devices.append((entry.0, entry.1)) }
+            }
+        }
+
+        // A phone on USB and wireless debugging at once shows up twice; keep
+        // the USB entry since it is faster and survives Wi-Fi drops.
+        var seen: [String: Int] = [:]
+        var unique: [PhysicalDevice] = []
+        for entry in devices.sorted(by: { $0.device.connection == .usb && $1.device.connection != .usb }) {
+            if let hw = entry.hardwareSerial, !hw.isEmpty {
+                if seen[hw] != nil { continue }
+                seen[hw] = unique.count
+            }
+            unique.append(entry.device)
+        }
+        return unique.sorted {
+            if $0.isReady != $1.isReady { return $0.isReady }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    /// Reads several system properties in one adb round trip.
+    static func properties(serial: String, keys: [String]) async -> [String: String] {
+        guard let adb = adbPath else { return [:] }
+        let allKeys = keys + ["ro.kernel.qemu"]
+        // getprop prints exactly one line per key, empty when unset.
+        let script = allKeys.map { "getprop \($0)" }.joined(separator: "; ")
+        guard let result = try? await Shell.run(
+            adb,
+            ["-s", serial, "shell", script],
+            timeout: 15
+        ), result.succeeded else {
+            return [:]
+        }
+        let values = result.stdout
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var output: [String: String] = [:]
+        for (key, value) in zip(allKeys, values) where !value.isEmpty {
+            output[key] = value
+        }
+        return output
+    }
+
+    /// `adb connect host:port` for devices using legacy `adb tcpip` mode.
+    public static func connect(address: String) async throws -> String {
+        guard let adb = adbPath else { throw ShellError.toolNotFound("adb") }
+        let result = try await Shell.run(adb, ["connect", address], timeout: 30)
+        let output = result.combined.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.succeeded,
+              output.localizedCaseInsensitiveContains("connected to") else {
+            throw ShellError.commandFailed(command: "adb connect \(address)", status: result.status, message: output)
+        }
+        return output
+    }
+
+    public static func disconnect(serial: String) async throws {
+        guard let adb = adbPath else { throw ShellError.toolNotFound("adb") }
+        try await Shell.check(adb, ["disconnect", serial], timeout: 20)
+    }
+
     /// qemu host RSS in MB, keyed by AVD name.
     public static func hostMemoryByAVD() async -> [String: Int] {
         guard let result = try? await Shell.run(

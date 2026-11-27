@@ -7,6 +7,8 @@ struct AppBrowserState: Identifiable {
     let title: String
     let platform: DevicePlatform
     let deviceID: String
+    /// Real hardware (devicectl / adb serial) rather than a simulator/emulator.
+    var isPhysical = false
     var apps: [InstalledApp] = []
     var isLoading = false
     var error: String?
@@ -18,6 +20,7 @@ struct AppBrowserState: Identifiable {
 final class DeviceStore {
     var simulators: [SimulatorDevice] = []
     var emulators: [AndroidDevice] = []
+    var physicalDevices: [PhysicalDevice] = []
     var isRefreshing = false
     var lastError: String?
     var statusMessage: String?
@@ -122,12 +125,13 @@ final class DeviceStore {
 
         let snapshot = await DeviceCatalog.load()
         AppLog.write(
-            "refresh done sims=\(snapshot.simulators.count) avds=\(snapshot.emulators.count) errors=\(snapshot.errors)"
+            "refresh done sims=\(snapshot.simulators.count) avds=\(snapshot.emulators.count) physical=\(snapshot.physicalDevices.count) errors=\(snapshot.errors)"
         )
         if !snapshot.simulators.isEmpty || simulators.isEmpty {
             simulators = snapshot.simulators
         }
         emulators = snapshot.emulators
+        physicalDevices = snapshot.physicalDevices
         if let error = snapshot.errors.first {
             lastError = error
         }
@@ -369,6 +373,71 @@ final class DeviceStore {
         await refresh()
     }
 
+    // MARK: - Physical devices
+
+    func install(file: URL, device: PhysicalDevice) async {
+        let key = device.id
+        guard !busy.contains(key) else { return }
+        guard device.isReady else {
+            record(message: "\(device.name): \(device.state.label)")
+            return
+        }
+        busy.insert(key)
+        defer { busy.remove(key) }
+
+        do {
+            switch device.platform {
+            case .ios:
+                let platforms = await SimctlService.supportedPlatforms(ofAppAt: file)
+                if platforms.contains("iPhoneSimulator"), !platforms.contains("iPhoneOS") {
+                    throw ShellError.commandFailed(
+                        command: "install",
+                        status: -1,
+                        message: "\(file.lastPathComponent) is a Simulator build. Build for a device (Any iOS Device) and sign it to install on \(device.name)."
+                    )
+                }
+                let bundle = try await SimctlService.bundleIdentifier(ofAppAt: file)
+                flash("Installing \(bundle) on \(device.name)…")
+                try await DevicectlService.install(device.identifier, appAt: file)
+                if launchAfterInstall {
+                    flash("Launching \(bundle) on \(device.name)…")
+                    try await DevicectlService.launch(device.identifier, bundleIdentifier: bundle)
+                }
+                flash(launchAfterInstall
+                    ? "Launched \(bundle) on \(device.name)."
+                    : "Installed \(bundle) on \(device.name).")
+
+            case .android:
+                let package = try await AndroidService.packageIdentifier(ofAPKAt: file)
+                flash("Installing \(package) on \(device.name)…")
+                try await AndroidService.install(apkAt: file, serial: device.identifier)
+                if launchAfterInstall {
+                    try await AndroidService.launch(package: package, serial: device.identifier)
+                }
+                flash(launchAfterInstall
+                    ? "Launched \(package) on \(device.name)."
+                    : "Installed \(package) on \(device.name).")
+            }
+        } catch {
+            record(error)
+        }
+    }
+
+    func disconnect(device: PhysicalDevice) async {
+        guard device.platform == .android, device.connection == .network else { return }
+        let key = device.id
+        guard !busy.contains(key) else { return }
+        busy.insert(key)
+        defer { busy.remove(key) }
+        do {
+            try await AndroidService.disconnect(serial: device.identifier)
+            flash("Disconnected \(device.name).")
+        } catch {
+            record(error)
+        }
+        await refresh()
+    }
+
     // MARK: - Installed apps
 
     func openApps(simulator: SimulatorDevice) async {
@@ -393,6 +462,18 @@ final class DeviceStore {
         await reloadApps()
     }
 
+    func openApps(device: PhysicalDevice) async {
+        guard device.isReady else { return }
+        appBrowser = AppBrowserState(
+            id: device.id,
+            title: device.name,
+            platform: device.platform,
+            deviceID: device.identifier,
+            isPhysical: true
+        )
+        await reloadApps()
+    }
+
     func reloadApps() async {
         guard var browser = appBrowser, !browser.isLoading else { return }
         browser.isLoading = true
@@ -402,6 +483,8 @@ final class DeviceStore {
         do {
             let apps: [InstalledApp]
             switch browser.platform {
+            case .ios where browser.isPhysical:
+                apps = try await DevicectlService.installedApps(udid: browser.deviceID)
             case .ios:
                 apps = try await SimctlService.installedApps(udid: browser.deviceID)
             case .android:
@@ -428,6 +511,8 @@ final class DeviceStore {
 
         do {
             switch browser.platform {
+            case .ios where browser.isPhysical:
+                try await DevicectlService.uninstall(browser.deviceID, bundleID: app.id)
             case .ios:
                 try await SimctlService.uninstall(browser.deviceID, bundleID: app.id)
             case .android:
@@ -457,6 +542,17 @@ final class DeviceStore {
     func installDropped(url: URL) async {
         switch url.pathExtension.lowercased() {
         case "app":
+            // Device builds can't run in the Simulator and vice versa, so let
+            // the bundle's platform pick the target.
+            let platforms = await SimctlService.supportedPlatforms(ofAppAt: url)
+            if platforms.contains("iPhoneOS") {
+                guard let device = physicalDevices.first(where: { $0.platform == .ios && $0.isReady }) else {
+                    record(message: "\(url.lastPathComponent) is a device build. Connect an iPhone or iPad to install it.")
+                    return
+                }
+                await install(file: url, device: device)
+                return
+            }
             guard let target = simulators.first(where: \.isBooted)
                 ?? visibleSimulators.first
                 ?? simulators.first else {
@@ -465,8 +561,13 @@ final class DeviceStore {
             }
             await install(file: url, simulator: target)
         case "apk":
+            if !emulators.contains(where: \.isRunning),
+               let device = physicalDevices.first(where: { $0.platform == .android && $0.isReady }) {
+                await install(file: url, device: device)
+                return
+            }
             guard let target = emulators.first(where: \.isRunning) ?? emulators.first else {
-                record(message: "No Android emulators available.")
+                record(message: "No Android emulators or devices available.")
                 return
             }
             await install(file: url, emulator: target)
@@ -482,6 +583,10 @@ final class DeviceStore {
         lines.append("simslim: \(Shell.findTool("simslim") ?? "not found")")
         lines.append("avdslim: \(Shell.findTool("avdslim") ?? "not found")")
         lines.append("adb: \(AndroidService.adbPath ?? "not found")")
+        let physical = physicalDevices
+            .map { "\($0.name) [\($0.platform.displayName), \($0.connection.displayName)]" }
+            .joined(separator: ", ")
+        lines.append("physical devices: \(physical.isEmpty ? "none" : physical)")
         lines.append("emulator: \(AndroidService.emulatorPath ?? "not found")")
         lines.append("Android SDK: \(AndroidService.sdkRoot ?? "not found")")
         lines.append("simslim managed labels: \(SimslimManagedLabels.all.count)")

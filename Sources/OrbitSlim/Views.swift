@@ -396,6 +396,126 @@ struct AndroidRow: View {
     }
 }
 
+struct PhysicalDeviceRow: View {
+    let device: PhysicalDevice
+    @Bindable var store: DeviceStore
+    @Environment(\.openWindow) private var openWindow
+
+    private var busy: Bool { store.isBusy(device.id) }
+
+    private var detail: String {
+        var parts: [String] = []
+        if device.isReady {
+            if let os = device.osVersion { parts.append(os) }
+            if let model = device.model, model != device.name { parts.append(model) }
+        } else {
+            parts.append(device.state.label)
+        }
+        parts.append(device.identifier)
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: device.platform == .ios ? "iphone" : "smartphone")
+                .font(.system(size: 13))
+                .foregroundStyle(device.isReady ? Color.green : Color.orange)
+                .frame(width: 10)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(device.name)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                    Label(device.connection.displayName, systemImage: device.connection.systemImage)
+                        .labelStyle(.titleAndIcon)
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.blue.opacity(0.1), in: Capsule())
+                    Text(device.platform.displayName)
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Text(detail)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(device.isReady ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.orange))
+                    .lineLimit(1)
+                    .help(detail)
+            }
+
+            Spacer(minLength: 6)
+
+            if busy {
+                ProgressView().controlSize(.small).scaleEffect(0.8)
+            }
+
+            Menu {
+                Button("Install & Launch .\(device.platform.installExtension)…") {
+                    guard let url = InstallFilePicker.choose(platform: device.platform, physical: true) else { return }
+                    Task { await store.install(file: url, device: device) }
+                }
+                .disabled(!device.isReady || busy)
+
+                Button("Installed Apps…") {
+                    Task {
+                        await store.openApps(device: device)
+                        openWindow(id: "manager")
+                        NSApp.activate(ignoringOtherApps: true)
+                    }
+                }
+                .disabled(!device.isReady || busy)
+
+                Divider()
+
+                if device.platform == .android && device.connection == .network {
+                    Button("Disconnect") {
+                        Task { await store.disconnect(device: device) }
+                    }
+                    .disabled(busy)
+                }
+
+                Button(device.platform == .ios ? "Copy UDID" : "Copy serial") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(device.identifier, forType: .string)
+                    store.flash("Copied \(device.identifier)")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 12))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 22)
+            .disabled(busy)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+    }
+}
+
+/// Shared between the menu bar popover and the manager window.
+struct PhysicalDevicesSection: View {
+    @Bindable var store: DeviceStore
+    var emptyText = "No devices connected. Plug one in over USB, or pair it over Wi-Fi in Xcode / Android wireless debugging."
+
+    var body: some View {
+        SectionCard(title: "Physical Devices", count: store.physicalDevices.count) {
+            if store.physicalDevices.isEmpty {
+                EmptyRow(text: store.isRefreshing ? "Looking for devices…" : emptyText)
+            } else {
+                ForEach(store.physicalDevices) { device in
+                    PhysicalDeviceRow(device: device, store: store)
+                    if device.id != store.physicalDevices.last?.id {
+                        Divider().padding(.leading, 14)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Device settings
 
 struct AndroidLaunchSettingsView: View {
@@ -541,7 +661,7 @@ struct DropZone: View {
                 .foregroundStyle(isTargeted ? Color.accentColor : .secondary)
             Text(isTargeted ? "Drop to install" : "Drop a .app or .apk")
                 .font(.system(size: 12, weight: .medium))
-            Text("Installs and launches on the first booted simulator or running emulator.")
+            Text("Device builds go to a connected iPhone; Simulator builds to the first booted simulator. APKs go to a running emulator, else a connected Android device.")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
         }
@@ -633,6 +753,8 @@ struct MenuContent: View {
 
             ScrollView {
                 VStack(spacing: 10) {
+                    PhysicalDevicesSection(store: store, emptyText: "No devices connected.")
+
                     SectionCard(title: "iOS Simulators", count: store.visibleSimulators.count) {
                         if store.visibleSimulators.isEmpty {
                             EmptyRow(text: emptySimulatorText)
@@ -794,6 +916,8 @@ struct ManagerView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     DropZone(store: store)
+
+                    PhysicalDevicesSection(store: store)
 
                     SectionCard(title: "iOS Simulators", count: store.visibleSimulators.count) {
                         if store.visibleSimulators.isEmpty {
@@ -1035,7 +1159,7 @@ struct InstalledAppsView: View {
 
 enum InstallFilePicker {
     @MainActor
-    static func choose(platform: DevicePlatform) -> URL? {
+    static func choose(platform: DevicePlatform, physical: Bool = false) -> URL? {
         NSApp.activate(ignoringOtherApps: true)
 
         let panel = NSOpenPanel()
@@ -1047,8 +1171,10 @@ enum InstallFilePicker {
 
         switch platform {
         case .ios:
-            panel.title = "Choose an iOS Simulator .app"
-            panel.message = "Select a Simulator-compatible .app bundle."
+            panel.title = physical ? "Choose an iOS .app" : "Choose an iOS Simulator .app"
+            panel.message = physical
+                ? "Select a signed device build (.app built for Any iOS Device)."
+                : "Select a Simulator-compatible .app bundle."
             if let type = UTType(filenameExtension: "app") {
                 panel.allowedContentTypes = [type]
             }

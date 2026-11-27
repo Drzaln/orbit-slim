@@ -36,6 +36,10 @@ struct OrbitSlimCLI {
                 try await bundleIdentifier(arguments)
             case "apps":
                 try await installedApps(arguments)
+            case "connect":
+                try await connect(arguments)
+            case "disconnect":
+                try await disconnect(arguments)
             case "debug-android":
                 try await debugAndroid()
             case "help", "--help", "-h":
@@ -69,6 +73,16 @@ struct OrbitSlimCLI {
             for device in snapshot.simulators {
                 let state = device.isBooted ? "booted" : "shutdown"
                 print("  \(device.udid)  \(pad(device.name, 26)) \(pad("\(device.platformName) \(device.runtimeName)", 16)) \(pad(state, 10)) \(device.slim.label)")
+            }
+        }
+
+        print("\nPHYSICAL DEVICES")
+        if snapshot.physicalDevices.isEmpty {
+            print("  (none)")
+        } else {
+            for device in snapshot.physicalDevices {
+                let state = device.isReady ? (device.osVersion ?? "ready") : device.state.label
+                print("  \(pad(device.identifier, 26)) \(pad(device.name, 26)) \(pad(device.platform.displayName, 8)) \(pad(device.connection.displayName, 8)) \(state)")
             }
         }
 
@@ -216,6 +230,44 @@ struct OrbitSlimCLI {
         let settings = DeviceSettingsStore.load()
         let bundle: String
 
+        let wantedPlatform: DevicePlatform? = switch url.pathExtension.lowercased() {
+        case "app": .ios
+        case "apk": .android
+        default: nil
+        }
+        let iosPlatforms = wantedPlatform == .ios ? await SimctlService.supportedPlatforms(ofAppAt: url) : []
+        let physical: PhysicalDevice?
+        if let explicitTarget {
+            physical = snapshot.physicalDevices.first { matches($0, explicitTarget) }
+        } else if iosPlatforms.contains("iPhoneOS") {
+            // A device build only runs on hardware.
+            physical = snapshot.physicalDevices.first { $0.platform == .ios && $0.isReady }
+            if physical == nil { throw CLIError.usage("\(url.lastPathComponent) is a device build. Connect an iPhone or iPad.") }
+        } else {
+            physical = nil
+        }
+
+        if let device = physical {
+            guard device.platform == wantedPlatform else {
+                throw CLIError.usage("\(device.name) is \(device.platform.displayName); expected a .\(device.platform.installExtension).")
+            }
+            guard device.isReady else { throw CLIError.usage("\(device.name): \(device.state.label)") }
+            switch device.platform {
+            case .ios:
+                bundle = try await SimctlService.bundleIdentifier(ofAppAt: url)
+                print("Installing \(bundle) on \(device.name)…")
+                try await DevicectlService.install(device.identifier, appAt: url)
+                try await DevicectlService.launch(device.identifier, bundleIdentifier: bundle)
+            case .android:
+                bundle = try await AndroidService.packageIdentifier(ofAPKAt: url)
+                print("Installing \(bundle) on \(device.name)…")
+                try await AndroidService.install(apkAt: url, serial: device.identifier)
+                try await AndroidService.launch(package: bundle, serial: device.identifier)
+            }
+            print("Installed and launched \(bundle) on \(device.name).")
+            return
+        }
+
         switch url.pathExtension.lowercased() {
         case "app":
             let sim: SimulatorDevice?
@@ -338,7 +390,16 @@ struct OrbitSlimCLI {
             print("Uninstalled \(identifier) from \(emulator.avdName).")
             return
         }
-        throw CLIError.usage("No simulator or AVD matches '\(target)'.")
+        if let device = snapshot.physicalDevices.first(where: { matches($0, target) }) {
+            guard device.isReady else { throw CLIError.usage("\(device.name): \(device.state.label)") }
+            switch device.platform {
+            case .ios: try await DevicectlService.uninstall(device.identifier, bundleID: identifier)
+            case .android: try await AndroidService.uninstall(package: identifier, serial: device.identifier)
+            }
+            print("Uninstalled \(identifier) from \(device.name).")
+            return
+        }
+        throw CLIError.usage("No simulator, AVD or device matches '\(target)'.")
     }
 
     private static func installedApps(_ arguments: [String]) async throws {        guard let target = arguments.first else {
@@ -371,10 +432,44 @@ struct OrbitSlimCLI {
             return
         }
 
-        throw CLIError.usage("No simulator or AVD matches '\(target)'.")
+        if let device = snapshot.physicalDevices.first(where: { matches($0, target) }) {
+            guard device.isReady else { throw CLIError.usage("\(device.name): \(device.state.label)") }
+            let apps = device.platform == .ios
+                ? try await DevicectlService.installedApps(udid: device.identifier)
+                : try await AndroidService.installedApps(serial: device.identifier)
+            print("\(device.name): \(apps.count) user apps")
+            for app in apps {
+                let version = app.version.map { "  v\($0)" } ?? ""
+                print("  \(pad(app.name, 26)) \(app.bundleID)\(version)")
+            }
+            return
+        }
+
+        throw CLIError.usage("No simulator, AVD or device matches '\(target)'.")
+    }
+
+    private static func connect(_ arguments: [String]) async throws {
+        guard let address = arguments.first else {
+            throw CLIError.usage("connect <host[:port]>  (Android devices in `adb tcpip` mode)")
+        }
+        let target = address.contains(":") ? address : address + ":5555"
+        print(try await AndroidService.connect(address: target))
+    }
+
+    private static func disconnect(_ arguments: [String]) async throws {
+        guard let serial = arguments.first else {
+            throw CLIError.usage("disconnect <host:port|serial>")
+        }
+        try await AndroidService.disconnect(serial: serial)
+        print("Disconnected \(serial).")
     }
 
     // MARK: - Helpers
+
+    private static func matches(_ device: PhysicalDevice, _ target: String) -> Bool {
+        device.identifier.caseInsensitiveCompare(target) == .orderedSame
+            || device.name.caseInsensitiveCompare(target) == .orderedSame
+    }
 
     private static func matches(_ sim: SimulatorDevice, _ target: String) -> Bool {
         sim.udid.caseInsensitiveCompare(target) == .orderedSame
@@ -397,15 +492,19 @@ struct OrbitSlimCLI {
           orbitslimctl shutdown <udid|name|avd>
           orbitslimctl slim <udid|name|avd>
           orbitslimctl unslim <udid|name|avd>
-          orbitslimctl install <file.app|file.apk> [udid|name|avd]
+          orbitslimctl install <file.app|file.apk> [udid|name|avd|serial]
           orbitslimctl package <file.apk>
           orbitslimctl bundleid <file.app>
-          orbitslimctl apps <udid|name|avd>
-          orbitslimctl uninstall <udid|name|avd> <bundle-id|package>
+          orbitslimctl apps <udid|name|avd|serial>
+          orbitslimctl uninstall <udid|name|avd|serial> <bundle-id|package>
+          orbitslimctl connect <host[:port]>
+          orbitslimctl disconnect <host:port>
           orbitslimctl help
 
         iOS boot prefers `simslim on` so the simulator boots slim.
         Android boot always uses `avdslim start` when available.
+        Physical iPhones/iPads (USB or Wi-Fi) go through `xcrun devicectl`;
+        Android phones through `adb` (USB, wireless debugging, or `connect`).
         """)
     }
 }

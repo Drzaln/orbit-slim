@@ -27,5 +27,10 @@ let package = Package(
             path: "Sources/orbitslimctl",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "OrbitSlimCoreTests",
+            dependencies: ["OrbitSlimCore"],
+            path: "Tests/OrbitSlimCoreTests"
+        ),
     ]
 )

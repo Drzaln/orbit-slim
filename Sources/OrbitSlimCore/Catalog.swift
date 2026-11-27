@@ -6,11 +6,15 @@ public enum DeviceCatalog {
     public static func load() async -> CatalogSnapshot {
         async let simulatorTask = loadSimulators()
         async let emulatorTask = AndroidService.snapshot()
-        let (simResult, emulators) = await (simulatorTask, emulatorTask)
+        async let iosDeviceTask = DevicectlService.list()
+        async let androidDeviceTask = AndroidService.physicalDevices()
+        let (simResult, emulators, iosDevices, androidDevices) =
+            await (simulatorTask, emulatorTask, iosDeviceTask, androidDeviceTask)
 
         return CatalogSnapshot(
             simulators: simResult.devices,
             emulators: emulators,
+            physicalDevices: iosDevices + androidDevices,
             errors: simResult.errors
         )
     }

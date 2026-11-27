@@ -197,12 +197,17 @@ public enum SimctlService {
     }
 
     public static func bundleIdentifier(ofAppAt url: URL) async throws -> String {
-        let plist = url.appendingPathComponent("Contents/Info.plist")
-        guard FileManager.default.fileExists(atPath: plist.path) else {
+        // iOS bundles are shallow (Info.plist at the root); Mac Catalyst and
+        // macOS-style bundles nest it under Contents/.
+        let candidates = [
+            url.appendingPathComponent("Info.plist"),
+            url.appendingPathComponent("Contents/Info.plist"),
+        ]
+        guard let plist = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
             throw ShellError.commandFailed(
                 command: "read Info.plist",
                 status: -1,
-                message: "No Contents/Info.plist inside \(url.lastPathComponent)."
+                message: "No Info.plist inside \(url.lastPathComponent)."
             )
         }
         let result = try await Shell.run(
@@ -219,6 +224,25 @@ public enum SimctlService {
             )
         }
         return bundle
+    }
+
+    /// `CFBundleSupportedPlatforms` from the bundle, e.g. `["iPhoneOS"]` for a
+    /// device build or `["iPhoneSimulator"]` for a Simulator build. Empty when
+    /// the key is missing or unreadable.
+    public static func supportedPlatforms(ofAppAt url: URL) async -> [String] {
+        let plist = url.appendingPathComponent("Info.plist")
+        guard FileManager.default.fileExists(atPath: plist.path),
+              let result = try? await Shell.run(
+                  "/usr/bin/plutil",
+                  ["-extract", "CFBundleSupportedPlatforms", "json", "-o", "-", plist.path],
+                  timeout: 15
+              ),
+              result.succeeded,
+              let data = result.stdout.data(using: .utf8),
+              let platforms = try? JSONSerialization.jsonObject(with: data) as? [String] else {
+            return []
+        }
+        return platforms
     }
 
     /// Xcode 26/27 replaced Simulator.app with DeviceHub.app. Open whichever
