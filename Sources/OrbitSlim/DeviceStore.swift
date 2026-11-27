@@ -54,6 +54,7 @@ final class DeviceStore {
 
     private var busy: Set<String> = []
     private var pollStarted = false
+    private var lastRefreshSummary: String?
     private var flashGeneration = 0
     private var pairingTask: Task<Void, Never>?
 
@@ -126,22 +127,49 @@ final class DeviceStore {
         AppLog.write("polling started")
         Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                let interval = self?.pollInterval ?? Self.backgroundPollInterval
+                try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 await self?.refresh()
             }
         }
     }
 
+    /// Poll briskly only while someone can see the lists or an operation is
+    /// in flight; in the background the menu bar icon needs no fresh data.
+    static let foregroundPollInterval: TimeInterval = 5
+    static let backgroundPollInterval: TimeInterval = 30
+
+    private var visibleSurfaces = 0
+
+    private var pollInterval: TimeInterval {
+        visibleSurfaces > 0 || !busy.isEmpty || pairing != nil
+            ? Self.foregroundPollInterval
+            : Self.backgroundPollInterval
+    }
+
+    /// Called by the menu popover and the manager window as they open.
+    func surfaceAppeared() async {
+        visibleSurfaces += 1
+        startPolling()
+        await refresh()
+    }
+
+    func surfaceDisappeared() {
+        visibleSurfaces = max(0, visibleSurfaces - 1)
+    }
+
     func refresh() async {
         guard !isRefreshing else { return }
         isRefreshing = true
-        AppLog.write("refresh start")
         defer { isRefreshing = false }
 
         let snapshot = await DeviceCatalog.load()
-        AppLog.write(
-            "refresh done sims=\(snapshot.simulators.count) avds=\(snapshot.emulators.count) physical=\(snapshot.physicalDevices.count) errors=\(snapshot.errors)"
-        )
+        // Polling runs every 5 s; log only when the picture changes.
+        let summary = "sims=\(snapshot.simulators.count) avds=\(snapshot.emulators.count) physical=\(snapshot.physicalDevices.count) errors=\(snapshot.errors)"
+        if summary != lastRefreshSummary {
+            lastRefreshSummary = summary
+            AppLog.write("refresh \(summary)")
+        }
         if !snapshot.simulators.isEmpty || simulators.isEmpty {
             simulators = snapshot.simulators
         }

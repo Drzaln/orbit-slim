@@ -18,6 +18,7 @@ enum Launcher {
         let fm = FileManager.default
         try fm.createDirectory(at: logDirectory, withIntermediateDirectories: true)
         let logURL = logDirectory.appendingPathComponent(logName)
+        LogRotation.rotateIfNeeded(logURL)
         if !fm.fileExists(atPath: logURL.path) {
             fm.createFile(atPath: logURL.path, contents: nil)
         }
@@ -51,6 +52,21 @@ enum Launcher {
             .split(separator: "\n")
             .suffix(lines)
             .joined(separator: "\n")
+    }
+}
+
+/// Size cap for OrbitSlim's logs: past `limit`, the file moves to
+/// `<name>.1` (replacing the previous one) and a fresh file starts.
+public enum LogRotation {
+    public static let defaultLimit: UInt64 = 2 * 1024 * 1024
+
+    public static func rotateIfNeeded(_ url: URL, limit: UInt64 = defaultLimit) {
+        let fm = FileManager.default
+        guard let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? UInt64,
+              size > limit else { return }
+        let previous = url.appendingPathExtension("1")
+        try? fm.removeItem(at: previous)
+        try? fm.moveItem(at: url, to: previous)
     }
 }
 

@@ -1033,10 +1033,8 @@ struct MenuContent: View {
             .padding(.vertical, 9)
         }
         .frame(width: 410, height: 590)
-        .task {
-            store.startPolling()
-            await store.refresh()
-        }
+        .task { await store.surfaceAppeared() }
+        .onDisappear { store.surfaceDisappeared() }
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsView(text: store.diagnose())
         }
@@ -1183,10 +1181,8 @@ struct ManagerView: View {
             StatusBar(store: store)
         }
         .frame(minWidth: 620, minHeight: 480)
-        .task {
-            store.startPolling()
-            await store.refresh()
-        }
+        .task { await store.surfaceAppeared() }
+        .onDisappear { store.surfaceDisappeared() }
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsView(text: store.diagnose())
         }

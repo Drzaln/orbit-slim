@@ -138,6 +138,8 @@ public enum AndroidService {
         }
 
         let lines = parseDeviceList(result.stdout).filter { !isEmulatorSerial($0.serial) }
+        // Forget phones that left, so a reconnect reads fresh properties.
+        PropertyCache.shared.retain(Set(lines.filter { $0.state == "device" }.map(\.serial)))
         guard !lines.isEmpty else { return [] }
 
         var devices: [(device: PhysicalDevice, hardwareSerial: String?)] = []
@@ -157,10 +159,7 @@ public enum AndroidService {
                     var version: String?
                     var hardwareSerial: String?
                     if state == .ready {
-                        let props = await properties(
-                            serial: line.serial,
-                            keys: ["ro.product.manufacturer", "ro.product.model", "ro.build.version.release", "ro.serialno"]
-                        )
+                        let props = await cachedIdentityProperties(serial: line.serial)
                         // ro.serialno identifies a QEMU guest too; skip those
                         // (an emulator reached via `adb connect localhost:5555`).
                         if props["ro.kernel.qemu"] == "1" { return nil }
@@ -205,6 +204,19 @@ public enum AndroidService {
             if $0.isReady != $1.isReady { return $0.isReady }
             return $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
+    }
+
+    /// Model, maker, version and hardware serial do not change while a phone
+    /// stays connected, so polling reads them once per connection.
+    static func cachedIdentityProperties(serial: String) async -> [String: String] {
+        if let cached = PropertyCache.shared[serial] { return cached }
+        let props = await properties(
+            serial: serial,
+            keys: ["ro.product.manufacturer", "ro.product.model", "ro.build.version.release", "ro.serialno"]
+        )
+        // An empty answer means the shell call failed; try again next poll.
+        if !props.isEmpty { PropertyCache.shared[serial] = props }
+        return props
     }
 
     /// Reads several system properties in one adb round trip.
@@ -688,5 +700,21 @@ public enum AndroidService {
         return match
             .replacingOccurrences(of: "package: name='", with: "")
             .replacingOccurrences(of: "'", with: "")
+    }
+}
+
+/// adb serial -> identity properties, for devices currently connected.
+final class PropertyCache: @unchecked Sendable {
+    static let shared = PropertyCache()
+    private let lock = NSLock()
+    private var entries: [String: [String: String]] = [:]
+
+    subscript(serial: String) -> [String: String]? {
+        get { lock.withLock { entries[serial] } }
+        set { lock.withLock { entries[serial] = newValue } }
+    }
+
+    func retain(_ serials: Set<String>) {
+        lock.withLock { entries = entries.filter { serials.contains($0.key) } }
     }
 }
