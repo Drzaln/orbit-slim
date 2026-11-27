@@ -36,6 +36,10 @@ struct OrbitSlimCLI {
                 try await bundleIdentifier(arguments)
             case "apps":
                 try await installedApps(arguments)
+            case "pair":
+                try await pair(arguments)
+            case "mirror", "scrcpy":
+                try await mirror(arguments)
             case "connect":
                 try await connect(arguments)
             case "disconnect":
@@ -102,6 +106,7 @@ struct OrbitSlimCLI {
         print("simslim: \(Shell.findTool("simslim") ?? "not found")")
         print("avdslim: \(Shell.findTool("avdslim") ?? "not found")")
         print("adb: \(AndroidService.adbPath ?? "not found")")
+        print("scrcpy: \(ScrcpyService.path ?? "not found")")
         print("emulator: \(AndroidService.emulatorPath ?? "not found")")
         print("Android SDK: \(AndroidService.sdkRoot ?? "not found")")
         print("simslim managed labels: \(SimslimManagedLabels.all.count)")
@@ -448,6 +453,62 @@ struct OrbitSlimCLI {
         throw CLIError.usage("No simulator, AVD or device matches '\(target)'.")
     }
 
+    private static func pair(_ arguments: [String]) async throws {
+        let progress: @Sendable (PairingProgress) async -> Void = { step in
+            switch step {
+            case .waitingForScan: print("Waiting for the phone to scan… (Ctrl-C to cancel)")
+            case .pairing(let address): print("Pairing with \(address)…")
+            case .connecting: print("Paired. Connecting…")
+            }
+        }
+
+        let serial: String
+        if arguments.count >= 2 {
+            serial = try await WirelessPairing.pairWithCode(
+                address: arguments[0],
+                code: arguments[1],
+                progress: progress
+            )
+        } else if arguments.isEmpty {
+            let credentials = PairingCredentials.random()
+            guard let qr = QRCode.terminalString(for: credentials.qrPayload) else {
+                throw CLIError.usage("Could not render the QR code.")
+            }
+            print("On the phone: Developer options → Wireless debugging → Pair device with QR code\n")
+            print(qr)
+            print("")
+            serial = try await WirelessPairing.pairWithQR(credentials, progress: progress)
+        } else {
+            throw CLIError.usage("pair                       (shows a QR code)\n       pair <ip:port> <code>      (Pair device with pairing code)")
+        }
+        print("Connected: \(serial)")
+    }
+
+    private static func mirror(_ arguments: [String]) async throws {
+        let snapshot = await DeviceCatalog.load()
+        let target = arguments.first
+        let android = snapshot.physicalDevices.filter { $0.platform == .android }
+
+        if let device = target.flatMap({ t in android.first { matches($0, t) } })
+            ?? (target == nil ? android.first(where: \.isReady) : nil) {
+            guard device.isReady else { throw CLIError.usage("\(device.name): \(device.state.label)") }
+            try await ScrcpyService.mirror(serial: device.identifier, title: device.name, wireless: device.connection == .network)
+            print("Mirroring \(device.name). Close the window to stop.")
+            return
+        }
+        if let emulator = snapshot.emulators.first(where: { e in
+            guard let serial = e.serial else { return false }
+            guard let target else { return true }
+            return e.avdName.caseInsensitiveCompare(target) == .orderedSame || serial == target
+        }), let serial = emulator.serial {
+            try await ScrcpyService.mirror(serial: serial, title: emulator.avdName, wireless: false)
+            print("Mirroring \(emulator.avdName). Close the window to stop.")
+            return
+        }
+        throw CLIError.usage(target.map { "No connected Android device or running emulator matches '\($0)'." }
+            ?? "No connected Android device or running emulator.")
+    }
+
     private static func connect(_ arguments: [String]) async throws {
         guard let address = arguments.first else {
             throw CLIError.usage("connect <host[:port]>  (Android devices in `adb tcpip` mode)")
@@ -497,6 +558,8 @@ struct OrbitSlimCLI {
           orbitslimctl bundleid <file.app>
           orbitslimctl apps <udid|name|avd|serial>
           orbitslimctl uninstall <udid|name|avd|serial> <bundle-id|package>
+          orbitslimctl pair [<ip:port> <code>]
+          orbitslimctl mirror [serial|name|avd]
           orbitslimctl connect <host[:port]>
           orbitslimctl disconnect <host:port>
           orbitslimctl help

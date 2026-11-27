@@ -365,6 +365,14 @@ struct AndroidRow: View {
                 }
                 .disabled(!device.isRunning || busy)
 
+                MirrorButton(
+                    store: store,
+                    serial: device.serial ?? "",
+                    title: device.avdName,
+                    wireless: false,
+                    enabled: device.isRunning
+                )
+
                 Divider()
 
                 Button("Stop emulator") {
@@ -467,6 +475,16 @@ struct PhysicalDeviceRow: View {
                 }
                 .disabled(!device.isReady || busy)
 
+                if device.platform == .android {
+                    MirrorButton(
+                        store: store,
+                        serial: device.identifier,
+                        title: device.name,
+                        wireless: device.connection == .network,
+                        enabled: device.isReady
+                    )
+                }
+
                 Divider()
 
                 if device.platform == .android && device.connection == .network {
@@ -495,10 +513,26 @@ struct PhysicalDeviceRow: View {
     }
 }
 
+struct MirrorButton: View {
+    @Bindable var store: DeviceStore
+    let serial: String
+    let title: String
+    let wireless: Bool
+    let enabled: Bool
+
+    var body: some View {
+        Button(ScrcpyService.isInstalled ? "Mirror Screen (scrcpy)" : "Mirror Screen — brew install scrcpy") {
+            Task { await store.mirror(serial: serial, title: title, wireless: wireless) }
+        }
+        .disabled(!enabled || serial.isEmpty || !ScrcpyService.isInstalled || store.isBusy("mirror:\(serial)"))
+    }
+}
+
 /// Shared between the menu bar popover and the manager window.
 struct PhysicalDevicesSection: View {
     @Bindable var store: DeviceStore
-    var emptyText = "No devices connected. Plug one in over USB, or pair it over Wi-Fi in Xcode / Android wireless debugging."
+    var emptyText = "No devices connected. Plug one in over USB, or pair an Android phone over Wi-Fi below."
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         SectionCard(title: "Physical Devices", count: store.physicalDevices.count) {
@@ -512,6 +546,191 @@ struct PhysicalDevicesSection: View {
                     }
                 }
             }
+
+            Divider()
+
+            Button {
+                store.beginPairing()
+                openWindow(id: "manager")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Label("Pair Android device over Wi-Fi…", systemImage: "qrcode")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.borderless)
+            .disabled(AndroidService.adbPath == nil)
+            .help(AndroidService.adbPath == nil ? "adb not found" : "Android 11+ wireless debugging")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+    }
+}
+
+// MARK: - Wireless pairing
+
+struct PairingSheet: View {
+    @Bindable var store: DeviceStore
+    @State private var address = ""
+    @State private var code = ""
+
+    private var state: PairingSheetState? { store.pairing }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Pair Android Device over Wi-Fi")
+                    .font(.system(size: 15, weight: .semibold))
+                Text("Android 11 or newer, on the same Wi-Fi network as this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Picker("", selection: Binding(
+                get: { state?.mode ?? .qr },
+                set: { mode in
+                    if mode == .qr {
+                        store.startQRPairing()
+                    } else {
+                        store.cancelPairingTaskForCodeEntry()
+                    }
+                }
+            )) {
+                Text("QR code").tag(PairingSheetState.Mode.qr)
+                Text("Pairing code").tag(PairingSheetState.Mode.code)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(state?.connectedSerial != nil)
+
+            if let serial = state?.connectedSerial {
+                success(serial: serial)
+            } else if state?.mode == .code {
+                codeForm
+            } else {
+                qrPanel
+            }
+
+            if let error = state?.error {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(error)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            HStack {
+                if state?.mode == .qr, state?.error != nil {
+                    Button("Show New Code") { store.startQRPairing() }
+                }
+                Spacer()
+                Button(state?.connectedSerial == nil ? "Cancel" : "Done") {
+                    store.cancelPairing()
+                }
+                .keyboardShortcut(state?.connectedSerial == nil ? .cancelAction : .defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 420)
+        .onDisappear { store.cancelPairing() }
+    }
+
+    private var qrPanel: some View {
+        HStack(alignment: .top, spacing: 16) {
+            Group {
+                if let payload = state?.credentials.qrPayload,
+                   let image = QRCode.cgImage(for: payload, scale: 6) {
+                    Image(decorative: image, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .frame(width: 170, height: 170)
+                        .padding(8)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 8))
+                } else {
+                    Color.secondary.opacity(0.1).frame(width: 186, height: 186)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                step(1, "On the phone, open Settings → Developer options → Wireless debugging.")
+                step(2, "Turn it on, then tap Pair device with QR code.")
+                step(3, "Scan this code.")
+                Spacer(minLength: 4)
+                progressLine
+            }
+        }
+    }
+
+    private var codeForm: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("On the phone, tap Wireless debugging → Pair device with pairing code, then enter what it shows.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Form {
+                TextField("IP address & port", text: $address, prompt: Text("192.168.1.20:37099"))
+                TextField("Wi-Fi pairing code", text: $code, prompt: Text("123456"))
+            }
+            .formStyle(.grouped)
+            HStack {
+                progressLine
+                Spacer()
+                Button("Pair") { store.pairWithCode(address: address, code: code) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(address.isEmpty || code.filter(\.isNumber).count < 6 || state?.isWorking == true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var progressLine: some View {
+        if let progress = state?.progress, state?.error == nil {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small).scaleEffect(0.8)
+                Text(label(for: progress))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func success(serial: String) -> some View {
+        let name = store.physicalDevices.first { $0.identifier == serial }?.name ?? serial
+        return HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 22))
+                .foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Connected to \(name)")
+                    .font(.system(size: 13, weight: .medium))
+                Text("It will reconnect on its own whenever Wireless debugging is on and both are on this network.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func step(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text("\(number).")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.system(size: 11))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func label(for progress: PairingProgress) -> String {
+        switch progress {
+        case .waitingForScan: return "Waiting for the phone…"
+        case .pairing(let address): return "Pairing with \(address)…"
+        case .connecting: return "Paired. Connecting…"
         }
     }
 }
@@ -973,6 +1192,12 @@ struct ManagerView: View {
         }
         .sheet(item: $store.appBrowser) { _ in
             InstalledAppsView(store: store)
+        }
+        .background {
+            // A second sheet on its own host view so it never fights the apps sheet.
+            Color.clear.sheet(item: $store.pairing) { _ in
+                PairingSheet(store: store)
+            }
         }
     }
 }

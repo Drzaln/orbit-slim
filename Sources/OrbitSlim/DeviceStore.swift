@@ -15,6 +15,19 @@ struct AppBrowserState: Identifiable {
     var uninstalling: Set<String> = []
 }
 
+struct PairingSheetState: Identifiable {
+    enum Mode: Hashable { case qr, code }
+
+    let id = UUID()
+    var mode: Mode = .qr
+    var credentials = PairingCredentials.random()
+    var progress: PairingProgress?
+    var error: String?
+    /// adb serial once the phone is paired and connected.
+    var connectedSerial: String?
+    var isWorking: Bool { progress != nil && error == nil && connectedSerial == nil }
+}
+
 @MainActor
 @Observable
 final class DeviceStore {
@@ -25,6 +38,7 @@ final class DeviceStore {
     var lastError: String?
     var statusMessage: String?
     var appBrowser: AppBrowserState?
+    var pairing: PairingSheetState?
 
     var bootSlim: Bool {
         didSet { UserDefaults.standard.set(bootSlim, forKey: Keys.bootSlim) }
@@ -41,6 +55,7 @@ final class DeviceStore {
     private var busy: Set<String> = []
     private var pollStarted = false
     private var flashGeneration = 0
+    private var pairingTask: Task<Void, Never>?
 
     private enum Keys {
         static let bootSlim = "bootSlim"
@@ -438,6 +453,96 @@ final class DeviceStore {
         await refresh()
     }
 
+    // MARK: - Wireless pairing
+
+    func beginPairing() {
+        pairing = PairingSheetState()
+        startQRPairing()
+    }
+
+    /// Generates fresh credentials and waits for a phone to scan them.
+    func startQRPairing() {
+        pairingTask?.cancel()
+        let credentials = PairingCredentials.random()
+        pairing?.mode = .qr
+        pairing?.credentials = credentials
+        pairing?.error = nil
+        pairing?.connectedSerial = nil
+        pairing?.progress = .waitingForScan
+        runPairing { progress in
+            try await WirelessPairing.pairWithQR(credentials, progress: progress)
+        }
+    }
+
+    func pairWithCode(address: String, code: String) {
+        pairingTask?.cancel()
+        pairing?.error = nil
+        pairing?.connectedSerial = nil
+        runPairing { progress in
+            try await WirelessPairing.pairWithCode(address: address, code: code, progress: progress)
+        }
+    }
+
+    /// Switching to manual entry: stop advertising-wait for the QR code.
+    func cancelPairingTaskForCodeEntry() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        pairing?.mode = .code
+        pairing?.progress = nil
+        pairing?.error = nil
+    }
+
+    func cancelPairing() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        pairing = nil
+    }
+
+    private func runPairing(
+        _ operation: @escaping @Sendable (@escaping @Sendable (PairingProgress) async -> Void) async throws -> String
+    ) {
+        let sheetID = pairing?.id
+        weak let weakSelf = self
+        pairingTask = Task { [weak self] in
+            do {
+                let serial = try await operation { progress in
+                    await weakSelf?.updatePairing(sheetID) { $0.progress = progress }
+                }
+                await self?.refresh()
+                let name = self?.physicalDevices.first { $0.identifier == serial }?.name ?? serial
+                self?.updatePairing(sheetID) { $0.connectedSerial = serial }
+                self?.flash("Paired \(name) over Wi-Fi.")
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.updatePairing(sheetID) { $0.error = error.localizedDescription }
+            }
+        }
+    }
+
+    /// Ignores updates from a sheet that was closed or restarted meanwhile.
+    private func updatePairing(_ id: UUID?, _ change: (inout PairingSheetState) -> Void) {
+        guard var state = pairing, state.id == id else { return }
+        change(&state)
+        pairing = state
+    }
+
+    // MARK: - Screen mirroring
+
+    func mirror(serial: String, title: String, wireless: Bool) async {
+        let key = "mirror:\(serial)"
+        guard !busy.contains(key) else { return }
+        busy.insert(key)
+        defer { busy.remove(key) }
+        do {
+            flash("Starting scrcpy for \(title)…")
+            try await ScrcpyService.mirror(serial: serial, title: title, wireless: wireless)
+            flash("Mirroring \(title).")
+        } catch {
+            record(error)
+        }
+    }
+
     // MARK: - Installed apps
 
     func openApps(simulator: SimulatorDevice) async {
@@ -587,6 +692,7 @@ final class DeviceStore {
             .map { "\($0.name) [\($0.platform.displayName), \($0.connection.displayName)]" }
             .joined(separator: ", ")
         lines.append("physical devices: \(physical.isEmpty ? "none" : physical)")
+        lines.append("scrcpy: \(ScrcpyService.path ?? "not found")")
         lines.append("emulator: \(AndroidService.emulatorPath ?? "not found")")
         lines.append("Android SDK: \(AndroidService.sdkRoot ?? "not found")")
         lines.append("simslim managed labels: \(SimslimManagedLabels.all.count)")
