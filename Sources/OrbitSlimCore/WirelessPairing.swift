@@ -73,7 +73,26 @@ public enum WirelessPairing {
             }
     }
 
-    public static func services() async -> [MDNSService] {
+    static let pairingType = "_adb-tls-pairing._tcp"
+    static let connectType = "_adb-tls-connect._tcp"
+
+    /// Services seen by adb and by macOS Bonjour, merged by name and type.
+    /// adb's own mDNS client misses phones on some Macs (VPNs such as
+    /// Tailscale are a common trigger), so Bonjour is always consulted too.
+    public static func services(type: String? = nil) async -> [MDNSService] {
+        async let fromADB = adbServices()
+        let bonjourTypes = type.map { [$0] } ?? [pairingType, connectType]
+        var merged = await fromADB.filter { service in type.map { service.type.hasPrefix($0) } ?? true }
+        for bonjourType in bonjourTypes {
+            for service in await Bonjour.services(type: bonjourType)
+            where !merged.contains(where: { $0.name == service.name && $0.type.hasPrefix(bonjourType) }) {
+                merged.append(service)
+            }
+        }
+        return merged
+    }
+
+    static func adbServices() async -> [MDNSService] {
         guard let adb = AndroidService.adbPath,
               let result = try? await Shell.run(adb, ["mdns", "services"], timeout: 10),
               result.succeeded else {
@@ -133,16 +152,16 @@ public enum WirelessPairing {
         var service: MDNSService?
         while service == nil {
             try Task.checkCancellation()
-            service = await services().first { $0.isPairing && $0.name == credentials.serviceName }
+            service = await services(type: pairingType).first { $0.name == credentials.serviceName }
             if service == nil {
                 guard Date() < deadline else {
                     throw ShellError.commandFailed(
                         command: "adb pair",
                         status: -1,
-                        message: "No phone answered the QR code. Check the phone and this Mac are on the same Wi-Fi, and that the network allows device discovery. Otherwise use a pairing code."
+                        message: "No phone answered the QR code. QR pairing needs the phone and this Mac on the same Wi-Fi (a VPN like Tailscale alone is not enough), on a network that allows device discovery. Otherwise use a pairing code."
                     )
                 }
-                try await Task.sleep(nanoseconds: 1_000_000_000)
+                try await Task.sleep(nanoseconds: 500_000_000)
             }
         }
         guard let service else { throw CancellationError() }
@@ -177,6 +196,7 @@ public enum WirelessPairing {
     static func waitForConnection(host: String, guid: String?, timeout: TimeInterval = 30) async throws -> String {
         guard let adb = AndroidService.adbPath else { throw ShellError.toolNotFound("adb") }
         let deadline = Date().addingTimeInterval(timeout)
+        var hosts: Set<String> = [host]
         var attemptedConnect = false
 
         while Date() < deadline {
@@ -185,16 +205,18 @@ public enum WirelessPairing {
                 let match = AndroidService.parseDeviceList(result.stdout).first { line in
                     guard line.state == "device" else { return false }
                     if let guid, line.serial.hasPrefix(guid) { return true }
-                    return line.serial.hasPrefix(host + ":") || line.serial.hasPrefix("[\(host)]:")
+                    return hosts.contains { line.serial.hasPrefix($0 + ":") || line.serial.hasPrefix("[\($0)]:") }
                 }
                 if let match { return match.serial }
             }
 
+            // adb's auto-connect relies on its own mDNS, which may see nothing.
             if !attemptedConnect,
-               let connect = await services().first(where: { service in
-                   service.isConnect && (service.host == host || (guid.map { service.name == $0 } ?? false))
+               let connect = await services(type: connectType).first(where: { service in
+                   service.host == host || (guid.map { service.name == $0 } ?? false)
                }) {
                 attemptedConnect = true
+                hosts.insert(connect.host)
                 _ = try? await AndroidService.connect(address: connect.address)
             }
             try await Task.sleep(nanoseconds: 1_000_000_000)

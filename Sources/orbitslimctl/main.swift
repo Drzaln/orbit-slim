@@ -44,6 +44,8 @@ struct OrbitSlimCLI {
                 try await connect(arguments)
             case "disconnect":
                 try await disconnect(arguments)
+            case "mdns":
+                await mdns()
             case "debug-android":
                 try await debugAndroid()
             case "help", "--help", "-h":
@@ -453,6 +455,17 @@ struct OrbitSlimCLI {
         throw CLIError.usage("No simulator, AVD or device matches '\(target)'.")
     }
 
+    private static func mdns() async {
+        let services = await WirelessPairing.services()
+        if services.isEmpty {
+            print("No wireless debugging services found. Turn on Wireless debugging on the phone, on the same Wi-Fi.")
+        }
+        for service in services {
+            let kind = service.isPairing ? "pairing" : service.isConnect ? "connect" : service.type
+            print("\(kind.padding(toLength: 8, withPad: " ", startingAt: 0))  \(service.address.padding(toLength: 22, withPad: " ", startingAt: 0))  \(service.name)")
+        }
+    }
+
     private static func pair(_ arguments: [String]) async throws {
         let progress: @Sendable (PairingProgress) async -> Void = { step in
             switch step {
@@ -562,6 +575,7 @@ struct OrbitSlimCLI {
           orbitslimctl mirror [serial|name|avd]
           orbitslimctl connect <host[:port]>
           orbitslimctl disconnect <host:port>
+          orbitslimctl mdns                 (wireless debugging services on the network)
           orbitslimctl help
 
         iOS boot prefers `simslim on` so the simulator boots slim.
