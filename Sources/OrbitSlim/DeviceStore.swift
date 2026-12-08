@@ -348,6 +348,27 @@ final class DeviceStore {
         await refresh()
     }
 
+    func wipeData(emulator: AndroidDevice) async {
+        let key = androidID(emulator)
+        guard !busy.contains(key) else { return }
+        busy.insert(key)
+        defer { busy.remove(key) }
+
+        do {
+            if let serial = emulator.serial {
+                flash("Stopping \(emulator.avdName)…")
+                try await AndroidService.shutdown(serial: serial)
+                try await AndroidService.waitForStop(avd: emulator.avdName)
+            }
+            flash("Wiping data on \(emulator.avdName)…")
+            try await AndroidService.wipeData(avd: emulator.avdName)
+            flash("\(emulator.avdName) data wiped. The next boot starts fresh.")
+        } catch {
+            record(error)
+        }
+        await refresh()
+    }
+
     func toggleSlim(emulator: AndroidDevice) async {
         let key = androidID(emulator)
         guard !busy.contains(key), let serial = emulator.serial else { return }

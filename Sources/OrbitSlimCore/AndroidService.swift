@@ -391,10 +391,33 @@ public enum AndroidService {
 
     // MARK: - AVD configuration
 
-    /// Locates `<avd>.avd/config.ini` across the usual Android homes.
-    public static func avdConfigURL(for avd: String) -> URL? {
+    /// Locates `<avd>.avd` across the usual Android homes.
+    public static func avdDirectoryURL(for avd: String) -> URL? {
         guard !avd.isEmpty, !avd.contains("/"), !avd.contains("..") else { return nil }
 
+        var seen = Set<String>()
+        for root in avdRoots {
+            let path = root + "/\(avd).avd"
+            guard seen.insert(path).inserted else { continue }
+            var isDirectory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                return URL(fileURLWithPath: path)
+            }
+        }
+        return nil
+    }
+
+    /// Locates `<avd>.avd/config.ini` across the usual Android homes.
+    public static func avdConfigURL(for avd: String) -> URL? {
+        guard let directory = avdDirectoryURL(for: avd) else { return nil }
+        let path = directory.appendingPathComponent("config.ini").path
+        return FileManager.default.fileExists(atPath: path)
+            ? URL(fileURLWithPath: path)
+            : nil
+    }
+
+    private static var avdRoots: [String] {
         let env = ProcessInfo.processInfo.environment
         var roots: [String] = []
         if let home = env["ANDROID_AVD_HOME"], !home.isEmpty {
@@ -406,16 +429,7 @@ public enum AndroidService {
         }
         roots.append(NSHomeDirectory() + "/.android/avd")
         roots.append(NSHomeDirectory() + "/.config/.android/avd")
-
-        var seen = Set<String>()
-        for root in roots {
-            let path = root + "/\(avd).avd/config.ini"
-            guard seen.insert(path).inserted else { continue }
-            if FileManager.default.fileExists(atPath: path) {
-                return URL(fileURLWithPath: path)
-            }
-        }
-        return nil
+        return roots
     }
 
     /// Merges camera/audio overrides into the AVD config without disturbing
@@ -485,6 +499,80 @@ public enum AndroidService {
         guard let adb = adbPath else { throw ShellError.toolNotFound("adb") }
         try await Shell.check(adb, ["-s", serial, "emu", "kill"], timeout: 45)
     }
+
+    /// Waits until adb no longer sees the AVD and the qemu process is gone, so
+    /// its data images are closed before they get deleted.
+    public static func waitForStop(avd: String, timeout: TimeInterval = 60) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            async let runningTask = runningEmulators()
+            async let memoryTask = hostMemoryByAVD()
+            let (running, memory) = await (runningTask, memoryTask)
+            if running[avd] == nil, memory[avd] == nil { return }
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        throw ShellError.commandFailed(
+            command: "stop \(avd)",
+            status: -1,
+            message: "\(avd) is still running. Stop it and try again."
+        )
+    }
+
+    /// Deletes the writable disk images, SD card and snapshots so the next
+    /// boot copies a fresh userdata partition from the system image. This is
+    /// the same clean state as Android Studio's "Wipe Data", without opening
+    /// Android Studio. The emulator must be stopped first.
+    public static func wipeData(avd: String) async throws {
+        guard let directory = avdDirectoryURL(for: avd) else {
+            throw ShellError.commandFailed(
+                command: "wipe \(avd)",
+                status: -1,
+                message: "Could not find the AVD folder for \(avd)."
+            )
+        }
+
+        async let runningTask = runningEmulators()
+        async let memoryTask = hostMemoryByAVD()
+        let (running, memory) = await (runningTask, memoryTask)
+        guard running[avd] == nil, memory[avd] == nil else {
+            throw ShellError.commandFailed(
+                command: "wipe \(avd)",
+                status: -1,
+                message: "\(avd) is still running. Stop it before wiping its data."
+            )
+        }
+
+        try wipeData(inAVDDirectory: directory)
+    }
+
+    /// Pure file-removal half of `wipeData(avd:)`, split out for testing.
+    static func wipeData(inAVDDirectory directory: URL) throws {
+        let fileManager = FileManager.default
+        for name in userDataFiles {
+            let url = directory.appendingPathComponent(name)
+            if fileManager.fileExists(atPath: url.path) {
+                try fileManager.removeItem(at: url)
+            }
+        }
+
+        // Snapshots (including avdslim's golden snapshot) carry old app and
+        // disk state; removing them forces a cold boot from the wiped image.
+        let snapshots = directory.appendingPathComponent("snapshots")
+        if fileManager.fileExists(atPath: snapshots.path) {
+            try fileManager.removeItem(at: snapshots)
+        }
+    }
+
+    private static let userDataFiles = [
+        "userdata-qemu.img",
+        "userdata-qemu.img.qcow2",
+        "cache.img",
+        "cache.img.qcow2",
+        "sdcard.img",
+        "sdcard.img.qcow2",
+        "bootcompleted.ini",
+        "read-snapshot.txt",
+    ]
 
     public static func isBootCompleted(serial: String) async -> Bool {
         guard let adb = adbPath else { return false }

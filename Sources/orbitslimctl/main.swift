@@ -22,6 +22,8 @@ struct OrbitSlimCLI {
                 try await boot(arguments)
             case "shutdown", "stop":
                 try await shutdown(arguments)
+            case "wipe":
+                try await wipeData(arguments)
             case "slim":
                 try await setSlim(arguments, slim: true)
             case "unslim", "restore":
@@ -185,6 +187,27 @@ struct OrbitSlimCLI {
             return
         }
         throw CLIError.usage("No simulator or AVD matches '\(target)'.")
+    }
+
+    private static func wipeData(_ arguments: [String]) async throws {
+        guard let target = arguments.first else {
+            throw CLIError.usage("wipe <avd>")
+        }
+        let snapshot = await DeviceCatalog.load()
+        guard let emulator = snapshot.emulators.first(where: {
+            $0.avdName.caseInsensitiveCompare(target) == .orderedSame
+        }) else {
+            throw CLIError.usage("No AVD matches '\(target)'.")
+        }
+
+        if let serial = emulator.serial {
+            print("Stopping \(emulator.avdName)…")
+            try await AndroidService.shutdown(serial: serial)
+            try await AndroidService.waitForStop(avd: emulator.avdName)
+        }
+        print("Wiping data on \(emulator.avdName)…")
+        try await AndroidService.wipeData(avd: emulator.avdName)
+        print("Wiped \(emulator.avdName). The next boot starts fresh.")
     }
 
     private static func setSlim(_ arguments: [String], slim: Bool) async throws {
@@ -564,6 +587,7 @@ struct OrbitSlimCLI {
           orbitslimctl diag
           orbitslimctl boot <udid|name|avd> [--stock]
           orbitslimctl shutdown <udid|name|avd>
+          orbitslimctl wipe <avd>
           orbitslimctl slim <udid|name|avd>
           orbitslimctl unslim <udid|name|avd>
           orbitslimctl install <file.app|file.apk> [udid|name|avd|serial]

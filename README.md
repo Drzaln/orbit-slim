@@ -24,6 +24,7 @@ right simslim/avdslim command.
 | Install & launch | `.app` → `simctl install` + `simctl launch` | `.apk` → `adb install -r` + launcher activity |
 | Installed apps | user apps via `simctl listapps` | third-party packages via `pm list packages -3` |
 | Uninstall | `simctl uninstall` | `adb uninstall` |
+| Wipe data | — | deletes userdata, cache, SD card and snapshots |
 | Slim status | live CLI + persisted launchd overrides | disabled package count |
 
 Extras:
@@ -31,6 +32,7 @@ Extras:
 - Drag-and-drop `.app` / `.apk` onto the Manager window.
 - Per-device **Installed Apps…** sheet with confirmation before uninstall.
 - Per-emulator **Launch Settings…** for camera (back/front webcam or virtual scene), host audio, RAM and low-RAM mode.
+- Per-emulator **Wipe Data…** to reset an AVD without Android Studio; stops it first and forces a cold boot next time.
 - Per-simulator **Simslim Options…** for `--except` categories and `--keep` daemons.
 - Menu bar popover for quick boot/stop, plus a full Manager window.
 - Settings: slim on boot, launch after install, show shutdown simulators.
@@ -109,6 +111,7 @@ orbitslimctl list
 orbitslimctl diag
 orbitslimctl boot <udid|name|avd> [--stock]
 orbitslimctl shutdown <udid|name|avd>
+orbitslimctl wipe <avd>
 orbitslimctl slim <udid|name|avd>
 orbitslimctl unslim <udid|name|avd>
 orbitslimctl install <file.app|file.apk> [target]

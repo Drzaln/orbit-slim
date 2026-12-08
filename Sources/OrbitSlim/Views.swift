@@ -271,6 +271,7 @@ struct AndroidRow: View {
     @Bindable var store: DeviceStore
     @Environment(\.openWindow) private var openWindow
     @State private var showLaunchSettings = false
+    @State private var showWipeConfirmation = false
 
     private var busy: Bool { store.isBusy("android:\(device.avdName)") }
 
@@ -380,6 +381,11 @@ struct AndroidRow: View {
                 }
                 .disabled(!device.isRunning || busy)
 
+                Button("Wipe Data…", role: .destructive) {
+                    showWipeConfirmation = true
+                }
+                .disabled(busy)
+
                 if let serial = device.serial {
                     Button("Copy serial") {
                         NSPasteboard.general.clearContents()
@@ -400,6 +406,20 @@ struct AndroidRow: View {
         .padding(.vertical, 8)
         .sheet(isPresented: $showLaunchSettings) {
             AndroidLaunchSettingsView(device: device, store: store)
+        }
+        .confirmationDialog(
+            "Wipe all data on \(device.avdName)?",
+            isPresented: $showWipeConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Wipe Data", role: .destructive) {
+                Task { await store.wipeData(emulator: device) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(device.isRunning
+                ? "This stops the emulator and deletes all apps, settings, files and snapshots. The next boot starts fresh."
+                : "This deletes all apps, settings, files and snapshots. The next boot starts fresh.")
         }
     }
 }
